@@ -1,6 +1,8 @@
 # Observation Specification v1.0
 
-> この仕様書は SHIO.exe v1 系列の正式仕様である。
+> 本仕様書はSHIO.exe観測AIの正式仕様である。
+> SHIO.exe は「観測AI」であり、投稿分類AIではない。
+> 投稿から対象者の状態を観測し、その観測結果を蓄積し、将来的な状態推論へ繋げることを目的とする。
 > v2以降の仕様変更は本仕様書を直接編集せず、新しい仕様書として管理する。
 
 ---
@@ -144,6 +146,7 @@ SHIO.exe は Nostr 投稿を観測し、AI によるイベント分類を行う�
 | ai_reasoning | TEXT | AI理由 |
 | ai_model | TEXT | 使用モデル |
 | secondary_events | TEXT | 副分類JSON |
+| prompt_version | TEXT | 観測プロンプトバージョン |
 
 ### learning_memory
 

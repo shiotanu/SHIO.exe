@@ -310,6 +310,7 @@ def migrate_db(conn):
         ("ai_reasoning", "TEXT"),
         ("ai_model", "TEXT"),
         ("secondary_events", "TEXT DEFAULT '[]'"),
+        ("prompt_version", "TEXT DEFAULT ''"),
     ]:
         if col not in existing_obs:
             conn.execute(f"ALTER TABLE observations ADD COLUMN {col} {col_type}")
@@ -586,17 +587,39 @@ def pubkey_to_hex(pubkey: str) -> str:
 
 
 CONFIG_PATH = Path(__file__).parent / "config.json"
+CONFIG_LOCAL_PATH = Path(__file__).parent / "config.local.json"
 NOSTR_STATE_PATH = Path(__file__).parent / "nostr_state.json"
 
 
+def _deep_merge(base: dict, override: dict) -> dict:
+    """base を基盤に、override の値で上書きする。ネストされた dict は再帰的にマージする。"""
+    result = dict(base)
+    for key, value in override.items():
+        if key in result and isinstance(result[key], dict) and isinstance(value, dict):
+            result[key] = _deep_merge(result[key], value)
+        else:
+            result[key] = value
+    return result
+
+
 def load_config():
-    if not CONFIG_PATH.exists():
-        return None
-    try:
-        with open(CONFIG_PATH, encoding="utf-8") as f:
-            return json.load(f)
-    except (json.JSONDecodeError, OSError):
-        return None
+    base_config = {}
+    if CONFIG_PATH.exists():
+        try:
+            with open(CONFIG_PATH, encoding="utf-8") as f:
+                base_config = json.load(f)
+        except (json.JSONDecodeError, OSError):
+            base_config = {}
+
+    if CONFIG_LOCAL_PATH.exists():
+        try:
+            with open(CONFIG_LOCAL_PATH, encoding="utf-8") as f:
+                local_config = json.load(f)
+            base_config = _deep_merge(base_config, local_config)
+        except (json.JSONDecodeError, OSError):
+            pass
+
+    return base_config if base_config else None
 
 
 def read_last_since() -> int | None:
@@ -759,11 +782,11 @@ def save_observation(conn, text: str, result: dict, elapsed: float,
         "(timestamp, input_text, event_type, estimated_state, confidence_score, "
         "elapsed_seconds, note, source_type, nostr_event_id, nostr_created_at, "
         "ai_event_type, ai_estimated_state, ai_confidence, ai_reasoning, ai_model, "
-        "secondary_events) "
-        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        "secondary_events, prompt_version) "
+        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
         (now, text, primary_event, result["state"], score, elapsed, result["note"],
          source_type, nostr_event_id, nostr_created_at,
-         ai_event, ai_state, ai_conf, ai_reason, ai_model, se_json)
+         ai_event, ai_state, ai_conf, ai_reason, ai_model, se_json, PROMPT_VERSION)
     )
     conn.commit()
     return conn.execute("SELECT last_insert_rowid()").fetchone()[0]

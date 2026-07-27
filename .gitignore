@@ -20,6 +20,9 @@ logs/
 # Runtime state
 nostr_state.json
 
+# Local config (environment-specific overrides)
+config.local.json
+
 # Editor / OS
 .vscode/
 .idea/
