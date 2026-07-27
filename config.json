@@ -1,0 +1,16 @@
+{
+  "nostr": {
+    "relay": "wss://yabu.me",
+    "target_pubkey": "npub1ya9zaph357ktgkcp72gzsj358sjgewgnvaa584lhv9d4zvv5mzcq67kj0m"
+  },
+  "ai": {
+    "enabled": true,
+    "model": "llama3.2:3b",
+    "ollama_host": "http://localhost:11434",
+    "timeout": 30,
+    "use_memory": false
+  },
+  "domain_keywords": {
+  },
+  "debug": false
+}
