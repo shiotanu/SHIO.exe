@@ -2687,6 +2687,10 @@ def nostr_main(conn):
                             elif cmd == "!learn":
                                 log("  自己学習を実行中...")
                                 run_learn(local_conn, ai_model, ai_host, ai_timeout)
+                            elif cmd == "!learnlog":
+                                show_learn_log(local_conn)
+                            elif cmd == "!learntest":
+                                run_learntest(local_conn)
                             elif cmd == "!journal":
                                 log("  観測日誌を生成中...")
                                 generate_journal(local_conn, ai_model, ai_host, ai_timeout, force=True)
