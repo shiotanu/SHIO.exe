@@ -1,4 +1,4 @@
-# SHIO.exe v1.0
+# SHIO.exe v1.1
 
 Nostr投稿を観測し、対象者の状態を蓄積する「観測AI」システム。
 
@@ -41,7 +41,8 @@ AI自身の人格形成を目的としない。
 | `nostr_observer.py` | Nostrリレー接続モジュール |
 | `config.json` | デフォルト設定 |
 | `config.local.json` | 環境依存設定（Git対象外） |
-| `observation_spec_v1.0.md` | 正式仕様書 |
+| `observation_spec_v1.0.md` | 正式仕様書（v1.0） |
+| `observation_spec_v1.1.md` | 正式仕様書（v1.1 / v1.0の拡張） |
 
 ## 設定
 
@@ -68,3 +69,4 @@ AI自身の人格形成を目的としない。
 ## 仕様書
 
 正式仕様は `observation_spec_v1.0.md` を参照のこと。
+v1.1の追加仕様は `observation_spec_v1.1.md` を参照。
