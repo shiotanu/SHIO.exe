@@ -10,6 +10,7 @@ import json
 import datetime
 import threading
 import sys
+import logging
 import urllib.request
 import urllib.error
 from pathlib import Path
@@ -29,6 +30,8 @@ PROMPT_VERSION = "v1.0"
 ANALYSIS_VERSION = "v1.0"
 RULE_VERSION = "v1.0"
 KEYWORD_VERSION = "v1.0"
+JST_OFFSET_HOURS = 9
+JOURNAL_PROMPT_VERSION = "v1.0"
 _log_file = None
 
 
@@ -41,6 +44,20 @@ def _init_log():
         _log_file = open(log_path, "a", encoding="utf-8")
     except OSError:
         _log_file = None
+    _wire_ai_logger()
+
+
+def _wire_ai_logger():
+    """ai_observer のDEBUGログ（例: 「未知イベント: 借金」）を日次ログファイルへ出力する。"""
+    if not _log_file:
+        return
+    logger = logging.getLogger("ai_observer")
+    logger.setLevel(logging.DEBUG)
+    if not logger.handlers:
+        handler = logging.StreamHandler(_log_file)
+        handler.setFormatter(logging.Formatter("%(message)s"))
+        logger.addHandler(handler)
+    logger.propagate = False
 
 
 def log(msg: str):
@@ -122,6 +139,21 @@ def format_elapsed(seconds: float) -> str:
         h = int(seconds // 3600)
         m = int((seconds % 3600) // 60)
         return f"{h}時間{m}分"
+
+
+def _to_utc_from_jst(local_jst_str: str) -> str:
+    """JSTローカル観測時刻文字列(%Y-%m-%d %H:%M:%S)をUTC文字列へ変換する。
+
+    PCのローカルタイムゾーンがJST(+9)である前提のフォールバック変換。
+    """
+    dt = datetime.datetime.strptime(local_jst_str, "%Y-%m-%d %H:%M:%S")
+    return (dt - datetime.timedelta(hours=JST_OFFSET_HOURS)).strftime("%Y-%m-%d %H:%M:%S")
+
+
+def _jst_date_from_utc(utc_str: str) -> str:
+    """UTC時刻文字列(%Y-%m-%d %H:%M:%S)からJSTの日付(YYYY-MM-DD)を算出する。"""
+    dt = datetime.datetime.strptime(utc_str, "%Y-%m-%d %H:%M:%S")
+    return (dt + datetime.timedelta(hours=JST_OFFSET_HOURS)).strftime("%Y-%m-%d")
 
 
 # --- Event Management ---
@@ -230,7 +262,11 @@ def init_db():
             ai_estimated_state TEXT,
             ai_confidence INTEGER,
             ai_reasoning TEXT,
-            ai_model TEXT
+            ai_model TEXT,
+            post_time_utc TEXT,
+            post_date_jst TEXT,
+            failure_code TEXT NOT NULL DEFAULT 'NONE',
+            event_id TEXT NOT NULL DEFAULT 'unknown'
         )
     """)
     conn.execute("""
@@ -311,9 +347,17 @@ def migrate_db(conn):
         ("ai_model", "TEXT"),
         ("secondary_events", "TEXT DEFAULT '[]'"),
         ("prompt_version", "TEXT DEFAULT ''"),
+        ("post_time_utc", "TEXT"),
+        ("post_date_jst", "TEXT"),
+        ("failure_code", "TEXT NOT NULL DEFAULT 'NONE'"),
+        ("event_id", "TEXT NOT NULL DEFAULT 'unknown'"),
     ]:
         if col not in existing_obs:
             conn.execute(f"ALTER TABLE observations ADD COLUMN {col} {col_type}")
+    conn.execute("""
+        CREATE INDEX IF NOT EXISTS idx_obs_post_date_jst
+        ON observations(post_date_jst)
+    """)
 
     # --- learning_memory ---
     mem_existing = [row[1] for row in conn.execute("PRAGMA table_info(learning_memory)")]
@@ -401,7 +445,43 @@ def migrate_db(conn):
             correction_count INTEGER DEFAULT 0,
             new_expressions TEXT DEFAULT '',
             ai_summary TEXT DEFAULT '',
-            created_at TEXT NOT NULL
+            created_at TEXT NOT NULL,
+            ai_model TEXT DEFAULT '',
+            prompt_version TEXT DEFAULT '',
+            updated_at TEXT DEFAULT '',
+            first_obs_id INTEGER DEFAULT 0,
+            last_obs_id INTEGER DEFAULT 0,
+            generation_count INTEGER DEFAULT 1
+        )
+    """)
+    journal_existing = [row[1] for row in conn.execute("PRAGMA table_info(observation_journal)")]
+    for col, col_type in [
+        ("ai_model", "TEXT DEFAULT ''"),
+        ("prompt_version", "TEXT DEFAULT ''"),
+        ("updated_at", "TEXT DEFAULT ''"),
+        ("first_obs_id", "INTEGER DEFAULT 0"),
+        ("last_obs_id", "INTEGER DEFAULT 0"),
+        ("generation_count", "INTEGER DEFAULT 1"),
+    ]:
+        if col not in journal_existing:
+            conn.execute(f"ALTER TABLE observation_journal ADD COLUMN {col} {col_type}")
+
+    # --- observation_snapshots (v1.1) ---
+    conn.execute("""
+        CREATE TABLE IF NOT EXISTS observation_snapshots (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            observation_id INTEGER NOT NULL,
+            energy TEXT,
+            mood TEXT,
+            fatigue TEXT,
+            action_type TEXT,
+            action_status TEXT,
+            expressed_emotion TEXT,
+            intention TEXT,
+            time_context TEXT,
+            object TEXT,
+            created_at TEXT NOT NULL,
+            UNIQUE(observation_id)
         )
     """)
 
@@ -504,6 +584,164 @@ def migrate_db(conn):
 
     conn.commit()
     _init_event_master(conn)
+    _backfill_post_time(conn)
+    _backfill_failure_code(conn)
+    _backfill_snapshots(conn)
+    _backfill_event_id(conn)
+    _backfill_journal_meta(conn)
+
+    conn.execute("""
+        CREATE TRIGGER IF NOT EXISTS obs_failure_code_v11
+        AFTER INSERT ON observation_analysis
+        FOR EACH ROW
+        WHEN NEW.final_result IS NOT NULL AND NEW.final_result != ''
+        BEGIN
+            UPDATE observations SET failure_code =
+                json_extract(NEW.final_result, '$.trace.failure_code')
+            WHERE id = NEW.observation_id
+              AND failure_code = 'NONE'
+              AND json_extract(NEW.final_result, '$.trace.failure_code') IS NOT NULL
+              AND json_extract(NEW.final_result, '$.trace.failure_code') != ''
+              AND json_extract(NEW.final_result, '$.trace.failure_code') != 'NONE';
+        END;
+    """)
+    conn.commit()
+
+
+def _backfill_post_time(conn):
+    """post_time_utc / post_date_jst を既存観測へバックフィルする（冪等）。
+
+    ① nostr_created_at が非NULL・非空の行: そのまま使用
+    ② それ以外: timestamp をJST観測時刻としてUTCへ変換
+    既に post_time_utc が設定されている行は変更しない。
+    """
+    conn.execute(
+        "UPDATE observations SET "
+        "post_time_utc = nostr_created_at, "
+        "post_date_jst = date(nostr_created_at, '+9 hours') "
+        "WHERE post_time_utc IS NULL "
+        "AND nostr_created_at IS NOT NULL AND trim(nostr_created_at) != ''"
+    )
+    conn.execute(
+        "UPDATE observations SET "
+        "post_time_utc = datetime(timestamp, '-9 hours'), "
+        "post_date_jst = date(timestamp) "
+        "WHERE post_time_utc IS NULL"
+    )
+    conn.commit()
+
+
+def _backfill_failure_code(conn):
+    """failure_code を既存観測へバックフィルする（冪等）。
+
+    observation_analysis.final_result の trace.failure_code が判定できる行のみ更新する。
+    AI解析行が存在しない既存行（AI無効 or AI呼び出し例外）は遡及判別ができないため
+    変更しない。仕様書では「過去データでは判別不能」と明記している。
+    """
+    conn.execute(
+        "UPDATE observations SET failure_code = "
+        "(SELECT json_extract(final_result, '$.trace.failure_code') "
+        " FROM observation_analysis "
+        " WHERE observation_analysis.observation_id = observations.id "
+        " AND json_extract(final_result, '$.trace.failure_code') IS NOT NULL "
+        " AND json_extract(final_result, '$.trace.failure_code') != '' "
+        " AND json_extract(final_result, '$.trace.failure_code') != 'NONE' "
+        " LIMIT 1) "
+        "WHERE failure_code = 'NONE' AND EXISTS ("
+        "  SELECT 1 FROM observation_analysis "
+        "  WHERE observation_analysis.observation_id = observations.id "
+        "  AND json_extract(final_result, '$.trace.failure_code') IS NOT NULL "
+        "  AND json_extract(final_result, '$.trace.failure_code') != '' "
+        "  AND json_extract(final_result, '$.trace.failure_code') != 'NONE'"
+        ")"
+    )
+    conn.commit()
+
+
+def _backfill_snapshots(conn):
+    """observation_snapshots を既存の final_result からバックフィルする（冪等）。
+
+    state_snapshot / observation が取得可能な行のみ登録する。
+    observation_id は UNIQUE のため同じ行は二重登録されない。
+    raw_response / final_result は変更しない。
+    """
+    rows = conn.execute(
+        "SELECT a.observation_id, a.final_result FROM observation_analysis a "
+        "LEFT JOIN observation_snapshots s ON s.observation_id = a.observation_id "
+        "WHERE s.observation_id IS NULL"
+    ).fetchall()
+    now = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    for obs_id, final_result in rows:
+        if not final_result:
+            continue
+        try:
+            data = json.loads(final_result)
+        except (ValueError, TypeError):
+            continue
+        if not isinstance(data, dict):
+            continue
+        ss = data.get("state_snapshot")
+        obs = data.get("observation")
+        if not isinstance(ss, dict):
+            ss = {}
+        if not isinstance(obs, dict):
+            obs = {}
+        if not ss and not obs:
+            continue
+        conn.execute(
+            "INSERT OR IGNORE INTO observation_snapshots "
+            "(observation_id, energy, mood, fatigue, action_type, action_status, "
+            "expressed_emotion, intention, time_context, object, created_at) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            (obs_id, ss.get("energy"), ss.get("mood"), ss.get("fatigue"),
+             obs.get("action_type"), obs.get("action_status"), obs.get("expressed_emotion"),
+             obs.get("intention"), obs.get("time_context"), obs.get("object"), now)
+        )
+    conn.commit()
+
+
+def _backfill_event_id(conn):
+    """event_id を既存観測へバックフィルする（冪等）。
+
+    最終イベントの解決順は corrected_event → ai_event_type → event_type。
+    event_master への自動追加は行わず、解決できない場合は "unknown" のままにする。
+    """
+    rows = conn.execute(
+        "SELECT id, event_type, ai_event_type, corrected_event, event_id "
+        "FROM observations "
+        "WHERE event_id IS NULL OR event_id = '' OR event_id = 'unknown'"
+    ).fetchall()
+    for obs_id, ev_type, ai_ev, corr, cur_eid in rows:
+        final_name = corr or ai_ev or ev_type
+        eid = get_event_id(conn, final_name)
+        if eid and eid != "unknown" and eid != cur_eid:
+            conn.execute("UPDATE observations SET event_id = ? WHERE id = ?", (eid, obs_id))
+    conn.commit()
+
+
+def _backfill_journal_meta(conn):
+    """observation_journal の v1.1 メタ情報をバックフィルする（冪等）。
+
+    ai_model / prompt_version は過去に実際に使用したものを確定できないため
+    空のままにする（推測で埋めない）。
+    """
+    conn.execute(
+        "UPDATE observation_journal SET updated_at = created_at "
+        "WHERE updated_at IS NULL OR updated_at = ''"
+    )
+    conn.execute(
+        "UPDATE observation_journal SET generation_count = 1 "
+        "WHERE generation_count IS NULL OR generation_count < 1"
+    )
+    conn.execute(
+        "UPDATE observation_journal SET "
+        "first_obs_id = COALESCE((SELECT MIN(id) FROM observations "
+        " WHERE post_date_jst = observation_journal.date), 0), "
+        "last_obs_id = COALESCE((SELECT MAX(id) FROM observations "
+        " WHERE post_date_jst = observation_journal.date), 0) "
+        "WHERE first_obs_id = 0 AND last_obs_id = 0"
+    )
+    conn.commit()
 
 
 BECH32_CHARSET = "qpzry9x8gf2tvdw0s3jn54khce6mua7l"
@@ -764,7 +1002,8 @@ def save_observation(conn, text: str, result: dict, elapsed: float,
                      nostr_created_at: str = None,
                      ai_result: dict = None,
                      primary_event: str = None,
-                     secondary_events: list = None):
+                     secondary_events: list = None,
+                     failure_code: str = "NONE"):
     now = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
     if primary_event is None:
         primary_event = result["event"]
@@ -777,19 +1016,57 @@ def save_observation(conn, text: str, result: dict, elapsed: float,
     ai_conf = ai_result.get("confidence") if ai_result else None
     ai_reason = ai_result.get("reason") if ai_result else None
     ai_model = ai_result.get("model") if ai_result else None
+
+    # 正式な投稿時刻: nostr_created_at(UTC)があればそのまま。なければ観測時刻(timestamp, JST)をUTCへ。
+    if nostr_created_at:
+        post_time_utc = nostr_created_at
+    else:
+        post_time_utc = _to_utc_from_jst(now)
+    post_date_jst = _jst_date_from_utc(post_time_utc)
+    event_id = get_event_id(conn, primary_event)
+
     conn.execute(
         "INSERT INTO observations "
         "(timestamp, input_text, event_type, estimated_state, confidence_score, "
         "elapsed_seconds, note, source_type, nostr_event_id, nostr_created_at, "
         "ai_event_type, ai_estimated_state, ai_confidence, ai_reasoning, ai_model, "
-        "secondary_events, prompt_version) "
-        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        "secondary_events, prompt_version, post_time_utc, post_date_jst, "
+        "failure_code, event_id) "
+        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
         (now, text, primary_event, result["state"], score, elapsed, result["note"],
          source_type, nostr_event_id, nostr_created_at,
-         ai_event, ai_state, ai_conf, ai_reason, ai_model, se_json, PROMPT_VERSION)
+         ai_event, ai_state, ai_conf, ai_reason, ai_model, se_json, PROMPT_VERSION,
+         post_time_utc, post_date_jst, failure_code, event_id)
     )
     conn.commit()
     return conn.execute("SELECT last_insert_rowid()").fetchone()[0]
+
+
+def _determine_failure_code(ai_result: dict, ai_enabled: bool) -> str:
+    """観測行の failure_code を決定する（保存時・トレース共通の単一ロジック）。
+
+    NONE / AI_DISABLED / AI_CALL_ERROR / JSON_PARSE_ERROR / FIELD_MISSING /
+    UNKNOWN_EVENT / INVALID_EVENT_NAME / EMPTY_REASON / FALLBACK_USED
+    """
+    if ai_result:
+        state = ai_result.get("state", "")
+        event = ai_result.get("primary_event") or ai_result.get("event", "")
+        reason = ai_result.get("reason", "")
+        if state == "AI解析失敗":
+            return "JSON_PARSE_ERROR"
+        if state == "フィールド不備":
+            return "FIELD_MISSING"
+        if event == "未知イベント":
+            return "UNKNOWN_EVENT"
+        if event not in ALLOWED_EVENTS:
+            return "INVALID_EVENT_NAME"
+        if not reason:
+            return "EMPTY_REASON"
+        if state in ("第一候補棄却", "意味あり文章"):
+            return "FALLBACK_USED"
+        return "NONE"
+    # AIが無効 or AI呼び出し例外で ai_result が得られなかった経路
+    return "AI_DISABLED" if not ai_enabled else "AI_CALL_ERROR"
 
 
 def _build_classification_trace(content: str, keyword_result: dict,
@@ -836,23 +1113,7 @@ def _build_classification_trace(content: str, keyword_result: dict,
         domain[cat] = detected_kw.get(cat, [])
 
     # --- ④ failure_code ---
-    failure_code = "NONE"
-    if ai_result:
-        state = ai_result.get("state", "")
-        event = ai_result.get("primary_event") or ai_result.get("event", "")
-        reason = ai_result.get("reason", "")
-        if state == "AI解析失敗":
-            failure_code = "JSON_PARSE_ERROR"
-        elif event == "未知イベント":
-            failure_code = "UNKNOWN_EVENT"
-        elif event not in ALLOWED_EVENTS:
-            failure_code = "INVALID_EVENT_NAME"
-        elif not reason:
-            failure_code = "EMPTY_REASON"
-        elif state in ("第一候補棄却", "意味あり文章"):
-            failure_code = "FALLBACK_USED"
-    elif not ai_enabled:
-        failure_code = "AI_DISABLED"
+    failure_code = _determine_failure_code(ai_result, ai_enabled)
 
     # --- ⑤ classification_path ---
     classification_path = []
@@ -963,6 +1224,22 @@ def save_ai_analysis(conn, obs_id: int, ai_result: dict,
          raw_response,
          json.dumps(final_result, ensure_ascii=False))
     )
+
+    # --- observation_snapshots 保存（AIが観測軸を出力した場合のみ登録） ---
+    obs_data = ai_result.get("observation")
+    ss_data = ai_result.get("state_snapshot")
+    obs = obs_data if isinstance(obs_data, dict) else {}
+    ss = ss_data if isinstance(ss_data, dict) else {}
+    if obs or ss:
+        conn.execute(
+            "INSERT OR IGNORE INTO observation_snapshots "
+            "(observation_id, energy, mood, fatigue, action_type, action_status, "
+            "expressed_emotion, intention, time_context, object, created_at) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            (obs_id, ss.get("energy"), ss.get("mood"), ss.get("fatigue"),
+             obs.get("action_type"), obs.get("action_status"), obs.get("expressed_emotion"),
+             obs.get("intention"), obs.get("time_context"), obs.get("object"), now)
+        )
     conn.commit()
 
 
@@ -1267,8 +1544,8 @@ def save_correction(conn, obs_id: int, text: str, original: str, corrected: str,
     corr_se_json = json.dumps(corrected_secondary or [], ensure_ascii=False)
     conn.execute(
         "UPDATE observations SET corrected_event = ?, corrected_at = ?, "
-        "secondary_events = ? WHERE id = ?",
-        (corrected, now, corr_se_json, obs_id)
+        "secondary_events = ?, event_id = ? WHERE id = ?",
+        (corrected, now, corr_se_json, get_event_id(conn, corrected), obs_id)
     )
     orig_eid = get_event_id(conn, original)
     corr_eid = get_event_id(conn, corrected)
@@ -2052,9 +2329,9 @@ def generate_journal(conn, model: str = "", host: str = "",
     ).fetchone()
 
     today_obs = conn.execute(
-        "SELECT event_type, estimated_state, corrected_event, "
+        "SELECT id, event_type, estimated_state, corrected_event, "
         "ai_event_type, secondary_events FROM observations "
-        "WHERE date(timestamp) = ?", (today,)
+        "WHERE post_date_jst = ?", (today,)
     ).fetchall()
 
     today_corrections = conn.execute(
@@ -2073,8 +2350,11 @@ def generate_journal(conn, model: str = "", host: str = "",
         return
 
     total = len(today_obs)
+    obs_ids = [row[0] for row in today_obs]
+    first_obs_id = min(obs_ids) if obs_ids else 0
+    last_obs_id = max(obs_ids) if obs_ids else 0
     event_count = {}
-    for ev_type, ev_state, corr, ai_ev, se_json in today_obs:
+    for obs_id, ev_type, ev_state, corr, ai_ev, se_json in today_obs:
         final_ev = corr or ai_ev or ev_type
         event_count[final_ev] = event_count.get(final_ev, 0) + 1
 
@@ -2117,20 +2397,29 @@ def generate_journal(conn, model: str = "", host: str = "",
             summary = ""
 
     now = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    journal_model = model if summary else ""
+    journal_prompt_version = JOURNAL_PROMPT_VERSION if summary else ""
     if existing:
         conn.execute(
             "UPDATE observation_journal SET post_count = ?, event_breakdown = ?, "
-            "correction_count = ?, new_expressions = ?, ai_summary = ? WHERE date = ?",
-            (total, breakdown_json, today_corrections, new_expr_str, summary, today)
+            "correction_count = ?, new_expressions = ?, ai_summary = ?, "
+            "ai_model = ?, prompt_version = ?, updated_at = ?, "
+            "first_obs_id = ?, last_obs_id = ?, "
+            "generation_count = generation_count + 1 WHERE date = ?",
+            (total, breakdown_json, today_corrections, new_expr_str, summary,
+             journal_model, journal_prompt_version, now,
+             first_obs_id, last_obs_id, today)
         )
     else:
         conn.execute(
             "INSERT INTO observation_journal "
             "(date, post_count, event_breakdown, correction_count, "
-            "new_expressions, ai_summary, created_at) "
-            "VALUES (?, ?, ?, ?, ?, ?, ?)",
+            "new_expressions, ai_summary, created_at, ai_model, prompt_version, "
+            "updated_at, first_obs_id, last_obs_id, generation_count) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
             (today, total, breakdown_json, today_corrections,
-             new_expr_str, summary, now)
+             new_expr_str, summary, now, journal_model, journal_prompt_version,
+             now, first_obs_id, last_obs_id, 1)
         )
     conn.commit()
 
@@ -2450,9 +2739,11 @@ def manual_main(conn):
             primary_event = result["event"]
             secondary_events = []
 
+        fc = _determine_failure_code(ai_result, ai_enabled)
         obs_id = save_observation(conn, text, result, elapsed, ai_result=ai_result,
                                   primary_event=primary_event,
-                                  secondary_events=secondary_events)
+                                  secondary_events=secondary_events,
+                                  failure_code=fc)
 
         # 直前の観測情報を保存（フィードバック用）
         last_obs_id = obs_id
@@ -2931,6 +3222,7 @@ def nostr_main(conn):
                 primary_event = result["event"]
                 secondary_events = []
 
+            fc = _determine_failure_code(ai_result, ai_enabled)
             obs_id = save_observation(
                 conn, content, result, elapsed,
                 source_type="nostr",
@@ -2939,6 +3231,7 @@ def nostr_main(conn):
                 ai_result=ai_result,
                 primary_event=primary_event,
                 secondary_events=secondary_events,
+                failure_code=fc,
             )
             if ai_result:
                 trace = _build_classification_trace(

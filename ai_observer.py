@@ -3,10 +3,13 @@ AI観測モジュール - SHIO.exe v1.0
 Ollamaを利用した投稿内容の状態推定を行う
 """
 import json
+import logging
 import re
 import urllib.request
 import urllib.error
 
+
+logger = logging.getLogger("ai_observer")
 
 DEFAULT_MODEL = "llama3.2:3b"
 DEFAULT_HOST = "http://localhost:11434"
@@ -682,19 +685,28 @@ def _truthy(val) -> bool:
 
 
 def _extract_event_from_json(parsed: dict) -> str | None:
-    # Check primary_event first (new format)
+    # primary_event（新形式）を最優先で確認する
+    # ALLOWED_EVENTS内ならそのまま返し、外の場合は生の文字列を記録しておく
+    primary_raw = None
     val = parsed.get("primary_event")
-    if isinstance(val, str) and val.strip() in ALLOWED_EVENTS:
-        return val.strip()
+    if isinstance(val, str) and val.strip():
+        event = val.strip()
+        if event in ALLOWED_EVENTS:
+            return event
+        primary_raw = event
 
-    # Check specific answer keys (backward compatibility)
+    # 後方互換キー
     for key in ("event", "分類名", "status", "event_type"):
         val = parsed.get(key)
-        if isinstance(val, str) and val.strip() in ALLOWED_EVENTS:
-            return val.strip()
+        if isinstance(val, str) and val.strip():
+            event = val.strip()
+            if event in ALLOWED_EVENTS:
+                return event
+            if primary_raw is None:
+                primary_raw = event
 
-    # If event is empty/not found, check state/emotion fields
-    # (model sometimes puts the category in state instead of event)
+    # 有効なイベントが見つからない場合、state/emotion フィールドを確認
+    # （モデルがカテゴリ名を state に置くことがある）
     for key in ("state", "状態", "emotion", "category"):
         val = parsed.get(key)
         if isinstance(val, str):
@@ -702,7 +714,7 @@ def _extract_event_from_json(parsed: dict) -> str | None:
                 if ev in val:
                     return ev
 
-    # Check if any ALLOWED_EVENT is a key with truthy value
+    # ALLOWED_EVENTS がキーになっている場合
     best_key = None
     best_order = len(ALLOWED_EVENTS)
     for key in parsed:
@@ -711,7 +723,12 @@ def _extract_event_from_json(parsed: dict) -> str | None:
             if order < best_order:
                 best_order = order
                 best_key = key
-    return best_key
+    if best_key:
+        return best_key
+
+    # 有効なイベント名が得られなかった場合でも、イベント名らしき文字列があれば返す。
+    # 非ALLOWED_EVENTS名は _build_result() 内の _normalize_unknown_event() で正規化される。
+    return primary_raw
 
 
 def _extract_secondary_events(parsed: dict) -> list:
@@ -890,7 +907,16 @@ def _build_result(parsed: dict, model: str, content: str) -> dict:
     reason = str(parsed.get("reason", parsed.get("reasoning", "")))
     secondary = _extract_secondary_events(parsed)
 
+    # 非ALLOWED_EVENTS名はここで正規化する（例: "借金" → "未知イベント"）
+    original_event = event
     event = _normalize_unknown_event(event, content)
+    normalized_from = None
+    if event != original_event:
+        normalized_from = original_event
+        if event == "未知イベント":
+            logger.debug("未知イベント: %s", original_event)
+        else:
+            logger.debug("イベント名を正規化: %s → %s", original_event, event)
     reason = _clean_reason(reason, event)
     if _is_template_reason(reason, content):
         reason = ""
@@ -905,7 +931,52 @@ def _build_result(parsed: dict, model: str, content: str) -> dict:
     result = {"primary_event": event, "secondary_events": secondary,
               "state": state, "confidence": conf, "reason": reason, "model": model}
     result["event"] = event
+    # 非ALLOWED名由来の正規化結果であることを _parse_response() へ伝える内部マーカー
+    if normalized_from:
+        result["_normalized_from"] = normalized_from
     return result
+
+
+def _looks_truncated(text: str) -> bool:
+    """JSONレスポンスが構造的に途中で切れているかを判定する。
+
+    閉じ括弧不足・未閉じ文字列・末尾が途中で終わる構造を検出する。
+    キー名の未クォート等の「切れていないが壊れたJSON」は対象外。
+    """
+    t = text.rstrip()
+    if not t:
+        return False
+
+    in_str = False
+    esc = False
+    depth = 0
+    for ch in t:
+        if esc:
+            esc = False
+            continue
+        if ch == "\\":
+            esc = True
+            continue
+        if ch == '"':
+            in_str = not in_str
+            continue
+        if in_str:
+            continue
+        if ch == "{":
+            depth += 1
+        elif ch == "}":
+            depth -= 1
+
+    # 閉じ括弧が不足している
+    if depth > 0:
+        return True
+    # 文字列が閉じていない
+    if in_str:
+        return True
+    # 末尾が途中（オブジェクト/配列/カンマ/コロン/文字列リテラル）で終わっている
+    if t[-1] in ("{", "[", ",", ":", '"'):
+        return True
+    return False
 
 
 def _parse_response(raw: str, model: str, content: str = "") -> dict:
@@ -918,6 +989,10 @@ def _parse_response(raw: str, model: str, content: str = "") -> dict:
     text = text[first_brace:]
 
     # ネスト対応で最後の有効なJSONオブジェクトを抽出
+    # 非ALLOWED_EVENTS名由来の正規化結果（_normalized_from 付き）は控えとし、
+    # より確度の高い（ALLOWED_EVENTS内の）イベントを持つオブジェクトを優先する。
+    valid_parsed = None
+    normalized_result = None
     for end in range(len(text) - 1, -1, -1):
         if text[end] != "}":
             continue
@@ -936,38 +1011,54 @@ def _parse_response(raw: str, model: str, content: str = "") -> dict:
                     except json.JSONDecodeError:
                         break
         if valid:
+            if valid_parsed is None:
+                valid_parsed = parsed
             result = _build_result(parsed, model, content)
             if result:
-                return result
+                normalized_from = result.pop("_normalized_from", None)
+                if normalized_from is None:
+                    return result
+                if normalized_result is None:
+                    normalized_result = result
+
+    if normalized_result is not None:
+        return normalized_result
+
+    # 有効なJSONオブジェクトは抽出できたが、必須フィールド（イベント情報）が不足している
+    if valid_parsed is not None:
+        return _fallback(model, "JSONフィールド不備: primary_event等のイベント情報が含まれていません",
+                         state="フィールド不備")
 
     # --- 通常パース失敗: JSON修復を試行 ---
     repaired = _repair_json(text)
     if repaired != text:
         try:
             parsed = json.loads(repaired)
+        except (json.JSONDecodeError, ValueError):
+            parsed = None
+        if isinstance(parsed, dict):
             result = _build_result(parsed, model, content)
             if result:
+                result.pop("_normalized_from", None)
                 return result
-        except (json.JSONDecodeError, ValueError):
-            pass
+            return _fallback(model, "JSONフィールド不備: primary_event等のイベント情報が含まれていません",
+                             state="フィールド不備")
 
-    # JSON解析失敗: 不完全JSONの可能性をチェック
-    incomplete_markers = ['"observation"', '"primary_event"', '"state_change"']
-    has_incomplete_json = any(m in text for m in incomplete_markers)
+    # JSON解析失敗: 構造的に途中で切れたJSONの場合のみ切断ヒントを付与する
     truncation_hint = ""
-    if has_incomplete_json:
+    if _looks_truncated(text):
         truncation_hint = " (レスポンスが途中で切れている可能性があります)"
 
     preview = text[:100] + ("..." if len(text) > 100 else "")
     return _fallback(model, f"JSON解析失敗{truncation_hint}: {preview}")
 
 
-def _fallback(model: str, error: str) -> dict:
+def _fallback(model: str, error: str, state: str = "AI解析失敗") -> dict:
     return {
         "primary_event": "未知イベント",
         "secondary_events": [],
         "event": "未知イベント",
-        "state": "AI解析失敗",
+        "state": state,
         "confidence": 0,
         "reason": f"AI解析エラー: {error}",
         "model": model,
